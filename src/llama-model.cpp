@@ -2233,9 +2233,87 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
 
+    load_tensors_router_f16();
     load_tensors_hadamard();
 
     return true;
+}
+
+// MoE router weights are small F32 matrices (the converter upcasts them from the BF16 checkpoint). An F32 x F32 matmul
+// skips the matrix units of GPUs that only have F16, BF16 or INT8 ones (e.g. RDNA3 on Vulkan), so the router gets slower
+// than the rest of the layer during prompt processing. F16 holds more mantissa bits than the checkpoint, so a router on
+// such a GPU is stored in F16. Routers that must be computed in F32 (load_prec_policy) and host-resident ones stay F32.
+// Set LLAMA_MOE_ROUTER_F32 to keep every router in F32.
+void llama_model_base::load_tensors_router_f16() {
+    if (getenv("LLAMA_MOE_ROUTER_F32") != nullptr) {
+        LLAMA_LOG_WARN("%s: LLAMA_MOE_ROUTER_F32 is set - the MoE routers stay in F32\n", __func__);
+        return;
+    }
+
+    size_t n_converted = 0;
+
+    for (auto & layer : layers) {
+        ggml_tensor * w = layer.ffn_gate_inp;
+        if (!w || w->type != GGML_TYPE_F32 || !w->buffer || ggml_backend_buffer_is_host(w->buffer) ||
+            prec_policy.prec_acc.count(w)) {
+            continue;
+        }
+
+        const size_t n = ggml_nelements(w);
+        std::vector<float> data(n);
+        ggml_backend_tensor_get(w, data.data(), 0, n * sizeof(float));
+
+        // F16 cannot hold values from 65504 up, such a router stays in F32
+        bool fits_f16 = true;
+        for (size_t i = 0; i < n; ++i) {
+            fits_f16 &= std::isfinite(data[i]) && std::fabs(data[i]) < 65504.0f;
+        }
+        if (!fits_f16) {
+            continue;
+        }
+
+        std::vector<ggml_fp16_t> data_f16(n);
+        ggml_fp32_to_fp16_row(data.data(), data_f16.data(), n);
+
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            throw std::runtime_error("failed to create router context");
+        }
+
+        ggml_tensor * w_f16 = ggml_new_tensor(ctx.get(), GGML_TYPE_F16, GGML_MAX_DIMS, w->ne);
+        ggml_set_name(w_f16, w->name);
+
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(w->buffer)) };
+        if (!buffer) {
+            throw std::runtime_error(format("unable to allocate the F16 router buffer of %s", w->name));
+        }
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_backend_tensor_set(w_f16, data_f16.data(), 0, n * sizeof(ggml_fp16_t));
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+
+        // name lookups (--override-tensor, LoRA) must find the tensor the graph reads
+        for (auto & [name, tensor] : tensors_by_name) {
+            if (tensor == w) {
+                tensor = w_f16;
+                break;
+            }
+        }
+        layer.ffn_gate_inp = w_f16;
+        n_converted++;
+    }
+
+    if (n_converted > 0) {
+        LLAMA_LOG_INFO("%s: stored %zu MoE router weight(s) in F16\n", __func__, n_converted);
+    }
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
